@@ -33,6 +33,8 @@ pub(crate) async fn admin_room_messages_route(
 		dir: body.dir.unwrap_or(Direction::Forward),
 		limit: body.limit,
 		filter: &filter,
+		history_before: None,
+		collapse_edits: false,
 		bypass_visibility: true,
 	})
 	.await?;

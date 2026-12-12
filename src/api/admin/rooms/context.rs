@@ -29,6 +29,8 @@ pub(crate) async fn admin_room_context_route(
 		sender_user: body.sender_user(),
 		sender_device: body.sender_device.as_deref(),
 		filter: &filter,
+		history: false,
+		collapse_edits: false,
 		limit: body.limit,
 		bypass_visibility: true,
 	})

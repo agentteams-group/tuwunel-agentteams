@@ -45,6 +45,7 @@ async fn load_timeline(
 	roomsincecount: PduCount,
 	next_batch: Option<PduCount>,
 	limit: usize,
+	collapse_edits: bool,
 ) -> Result<(Vec<(PduCount, PduEvent)>, bool, PduCount), Error> {
 	load_timeline_with_errors(
 		services,
@@ -54,6 +55,7 @@ async fn load_timeline(
 		next_batch,
 		limit,
 		TimelineErrors::Ignore,
+		collapse_edits,
 	)
 	.await
 }
@@ -74,10 +76,12 @@ async fn load_timeline_fallible(
 		next_batch,
 		limit,
 		TimelineErrors::Propagate,
+		false,
 	)
 	.await
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn load_timeline_with_errors(
 	services: &Services,
 	sender_user: &UserId,
@@ -86,6 +90,7 @@ async fn load_timeline_with_errors(
 	next_batch: Option<PduCount>,
 	limit: usize,
 	errors: TimelineErrors,
+	collapse_edits: bool,
 ) -> Result<(Vec<(PduCount, PduEvent)>, bool, PduCount), Error> {
 	let until = next_batch.map(|count| count.saturating_add(1));
 	let pdus = services
@@ -117,6 +122,10 @@ async fn load_timeline_with_errors(
 
 		if pducount <= roomsincecount {
 			break;
+		}
+
+		if collapse_edits && limit != 0 && crate::message::is_edit(&pdu) {
+			continue;
 		}
 
 		if timeline_pdus.len() == limit {
