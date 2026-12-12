@@ -390,11 +390,9 @@ async fn load_left_room(
 		.take(timeline_limit)
 		.wide_then(|pdu| with_membership(services, pdu, sender_user, encrypted))
 		.wide_then(|pdu| {
-			services.pdu_metadata.bundle_for_timeline(
-				sender_user,
-				pdu,
-				collapse_edits.then(|| PduCount::Normal(horizon).saturating_add(1)),
-			)
+			services
+				.pdu_metadata
+				.bundle_aggregations(sender_user, pdu)
 		})
 		.collect::<Vec<_>>();
 

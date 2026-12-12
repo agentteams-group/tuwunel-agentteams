@@ -103,6 +103,12 @@ async fn load_timeline_with_errors(
 	let mut last_timeline_count = PduCount::max();
 	let mut first = true;
 	let mut limited = false;
+	let mut edits = crate::message::EditFilter::new(
+		services,
+		sender_user,
+		collapse_edits && limit != 0,
+		until,
+	);
 
 	while let Some(pdu) = pdus.next().await {
 		let (pducount, pdu) = match pdu {
@@ -124,7 +130,7 @@ async fn load_timeline_with_errors(
 			break;
 		}
 
-		if collapse_edits && limit != 0 && crate::message::is_edit(&pdu) {
+		if !edits.keep(pducount, &pdu).await {
 			continue;
 		}
 

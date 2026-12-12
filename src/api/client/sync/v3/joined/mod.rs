@@ -285,7 +285,6 @@ pub(super) async fn load_room(
 		last_privateread_update,
 		send_notification_counts,
 		filter,
-		collapse_edits,
 	)
 	.await;
 
@@ -499,7 +498,6 @@ async fn await_join_aggregates(
 	last_privateread_update: u64,
 	send_notification_counts: bool,
 	filter: &FilterDefinition,
-	collapse_edits: bool,
 ) -> JoinAggregates {
 	let (notification_count, highlight_count, thread_counts) =
 		notification_count_futures(services, sender_user, room_id, send_notification_counts);
@@ -530,7 +528,6 @@ async fn await_join_aggregates(
 		joined_sender_member,
 		encrypted,
 		filter,
-		collapse_edits.then(|| PduCount::Normal(next_batch).saturating_add(1)),
 	);
 
 	let account_data_events = collect_room_account_data(services, sender_user, room_id, since);
@@ -748,7 +745,6 @@ fn collect_room_events<'a>(
 	joined_sender_member: Option<PduEvent>,
 	encrypted: bool,
 	filter: &'a FilterDefinition,
-	edit_before: Option<PduCount>,
 ) -> impl Future<Output = Vec<PduEvent>> + Send + 'a {
 	let include_in_timeline = |event: &PduEvent| filter.room.timeline.matches(event);
 	timeline_pdus
@@ -762,7 +758,7 @@ fn collect_room_events<'a>(
 		.wide_then(move |pdu| {
 			services
 				.pdu_metadata
-				.bundle_for_timeline(sender_user, pdu, edit_before)
+				.bundle_aggregations(sender_user, pdu)
 		})
 		.collect::<Vec<_>>()
 }

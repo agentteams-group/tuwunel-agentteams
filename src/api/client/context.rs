@@ -35,7 +35,7 @@ use tuwunel_service::{
 use crate::{
 	Ruma, is_ignored_pdu,
 	message::{
-		add_membership_unsigned, event_filter, event_filters, ignored_filter,
+		EditFilter, add_membership_unsigned, event_filter, event_filters, ignored_filter,
 		lazy_loading_witness, related_by_filter, with_membership,
 	},
 };
@@ -69,7 +69,7 @@ pub(crate) async fn get_context_route(
 		sender_device: body.sender_device.as_deref(),
 		filter: &body.filter,
 		history: query.history_before.is_some(),
-		collapse_edits: query.collapse_edits,
+		collapse_edits: query.collapse_edits.unwrap_or(true),
 		limit: Some(body.limit),
 		bypass_visibility: false,
 	})
@@ -97,7 +97,7 @@ pub struct ContextArgs<'a> {
 	/// Only recover AgentTeams messages before the base event.
 	pub history: bool,
 
-	/// Hide standalone edits on both sides while retaining the requested event.
+	/// Skip superseded edits on both sides while retaining the requested event.
 	pub collapse_edits: bool,
 
 	/// Requested maximum number of surrounding timeline events.
@@ -162,9 +162,8 @@ pub async fn event_context(
 		services,
 		filter,
 		history,
-		edit_before: history
-			.then_some(base_count)
-			.or_else(|| collapse_edits.then(PduCount::max)),
+		edit_before: history.then_some(base_count),
+		collapse_edits,
 		shortroomid,
 		sender_user,
 		encrypted,
@@ -355,6 +354,7 @@ struct TimelineHalf<'a> {
 	filter: &'a RoomEventFilter,
 	history: bool,
 	edit_before: Option<PduCount>,
+	collapse_edits: bool,
 	shortroomid: ShortRoomId,
 	sender_user: &'a UserId,
 	encrypted: bool,
@@ -374,14 +374,18 @@ where
 		filter,
 		history,
 		edit_before,
+		collapse_edits,
 		shortroomid,
 		sender_user,
 		encrypted,
 		bypass_visibility,
 	} = half;
 
-	pdus.ignore_err()
-		.ready_filter_map(|item| event_filter(item, filter, history, edit_before.is_some()))
+	let events = pdus
+		.ignore_err()
+		.ready_filter_map(|item| event_filter(item, filter, history));
+	EditFilter::new(services, sender_user, collapse_edits && !history, None)
+		.apply(events)
 		.wide_filter_map(|item| related_by_filter(services, shortroomid, filter, item))
 		.wide_filter_map(|item| event_filters(services, sender_user, item, bypass_visibility))
 		.take(take)

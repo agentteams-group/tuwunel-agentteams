@@ -119,8 +119,10 @@ pub(crate) async fn sync_events_route(
 	body: Ruma<sync_events::v3::Request>,
 ) -> Result<Response> {
 	let sender_user = body.sender_user();
-	let collapse_edits =
-		body.body.since.is_none() && crate::message::timeline_query(&uri)?.collapse_edits;
+	let collapse_edits = body.body.since.is_none()
+		&& crate::message::timeline_query(&uri)?
+			.collapse_edits
+			.unwrap_or(true);
 	let sender_device = body.sender_device.as_deref();
 
 	let filter = body

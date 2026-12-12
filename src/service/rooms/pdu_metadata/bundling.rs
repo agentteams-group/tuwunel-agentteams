@@ -287,7 +287,7 @@ async fn bundle_thread_latest_edit(&self, sender_user: &UserId, pdu: &mut Pdu) {
 /// `origin_server_ts`, which the typed index sorts on.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-async fn newest_replacement(&self, parent: &Pdu, before: Option<PduCount>) -> Option<Pdu> {
+pub async fn newest_replacement(&self, parent: &Pdu, before: Option<PduCount>) -> Option<Pdu> {
 	if parent.is_redacted() {
 		return None;
 	}
