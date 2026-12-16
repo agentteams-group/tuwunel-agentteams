@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use axum::extract::State;
+use axum::{extract::State, http::Uri};
 use futures::{
 	FutureExt, StreamExt, TryFutureExt,
 	future::{join, join3, join4, join5},
@@ -62,6 +62,7 @@ struct Params<'a> {
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &'a FilterDefinition,
+	collapse_edits: bool,
 }
 
 type PresenceUpdates = HashMap<OwnedUserId, PresenceEventContent>;
@@ -114,9 +115,14 @@ type PresenceUpdates = HashMap<OwnedUserId, PresenceEventContent>;
 pub(crate) async fn sync_events_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
+	uri: Uri,
 	body: Ruma<sync_events::v3::Request>,
 ) -> Result<Response> {
 	let sender_user = body.sender_user();
+	let collapse_edits = body.body.since.is_none()
+		&& crate::message::timeline_query(&uri)?
+			.collapse_edits
+			.unwrap_or(true);
 	let sender_device = body.sender_device.as_deref();
 
 	let filter = body
@@ -199,6 +205,7 @@ pub(crate) async fn sync_events_route(
 				full_state,
 				state_after,
 				filter: &filter,
+				collapse_edits,
 			})
 			.await?;
 
@@ -285,6 +292,7 @@ async fn build_sync_events(
 		full_state,
 		state_after,
 		filter,
+		collapse_edits,
 	}: Params<'_>,
 ) -> Result<Response> {
 	let profile_since = since;
@@ -303,6 +311,7 @@ async fn build_sync_events(
 		full_state,
 		state_after,
 		filter,
+		collapse_edits,
 	);
 
 	let left_rooms = collect_left_rooms(
@@ -313,6 +322,7 @@ async fn build_sync_events(
 		full_state,
 		state_after,
 		filter,
+		collapse_edits,
 	);
 
 	let invited_rooms =
@@ -439,6 +449,7 @@ fn collect_joined_rooms<'a>(
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &'a FilterDefinition,
+	collapse_edits: bool,
 ) -> impl Future<
 	Output = (BTreeMap<OwnedRoomId, JoinedRoom>, HashSet<OwnedUserId>, HashSet<OwnedUserId>),
 > + Send
@@ -466,6 +477,7 @@ fn collect_joined_rooms<'a>(
 				full_state,
 				state_after,
 				filter,
+				collapse_edits,
 			)
 			.map_ok(move |(joined_room, dlu, jeu)| (room_id, joined_room, dlu, jeu))
 			.ok()

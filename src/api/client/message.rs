@@ -1,7 +1,9 @@
-use axum::extract::State;
-use futures::{FutureExt, StreamExt, TryFutureExt, pin_mut};
+use std::collections::HashMap;
+
+use axum::{extract::State, http::Uri};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, pin_mut, stream};
 use ruma::{
-	DeviceId, RoomId, UInt, UserId,
+	DeviceId, EventId, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
 	api::{
 		Direction,
 		client::{filter::RoomEventFilter, message::get_message_events},
@@ -12,6 +14,7 @@ use ruma::{
 	},
 	serde::Raw,
 };
+use serde::Deserialize;
 use tuwunel_core::{
 	Err, Result, at, err, ref_at,
 	smallvec::SmallVec,
@@ -67,6 +70,12 @@ pub struct MessagesArgs<'a> {
 	/// Filter for timeline events and membership state.
 	pub filter: &'a RoomEventFilter,
 
+	/// Only for AgentTeams history recovery. Edits must predate this input.
+	pub history_before: Option<PduCount>,
+
+	/// Skip superseded edits while keeping the latest edit in the timeline.
+	pub collapse_edits: bool,
+
 	/// Skip the room-visibility gate and the per-event visibility and ignore
 	/// filters, for admin callers that see all history.
 	pub bypass_visibility: bool,
@@ -108,8 +117,26 @@ const LIMIT_DEFAULT: usize = 10;
 ///   where the user was joined, depending on `history_visibility`)
 pub(crate) async fn get_message_events_route(
 	State(services): State<crate::State>,
+	uri: Uri,
 	body: Ruma<get_message_events::v3::Request>,
 ) -> Result<get_message_events::v3::Response> {
+	let query = timeline_query(&uri)?;
+	let history_before = if let Some(anchor) = query.history_before {
+		if !matches!(body.dir, Direction::Backward) {
+			return Err!(Request(InvalidParam("History recovery requires dir=b")));
+		}
+		let (id, _) = super::context::resolve_base_event(
+			&services,
+			&body.room_id,
+			&anchor,
+			body.sender_user(),
+			false,
+		)
+		.await?;
+		Some(id.pdu_count())
+	} else {
+		None
+	};
 	get_messages(&services, MessagesArgs {
 		room_id: &body.room_id,
 		sender_user: body.sender_user(),
@@ -119,6 +146,10 @@ pub(crate) async fn get_message_events_route(
 		dir: body.dir,
 		limit: Some(body.limit),
 		filter: &body.filter,
+		history_before,
+		collapse_edits: query
+			.collapse_edits
+			.unwrap_or(matches!(body.dir, Direction::Backward)),
 		bypass_visibility: false,
 	})
 	.await
@@ -141,6 +172,8 @@ pub async fn get_messages(
 		dir,
 		limit,
 		filter,
+		history_before,
+		collapse_edits,
 		bypass_visibility,
 	} = args;
 
@@ -166,6 +199,7 @@ pub async fn get_messages(
 			| Direction::Backward => PduCount::max(),
 		});
 
+	let from = history_before.map_or(from, |anchor| from.min(anchor));
 	let to: Option<PduCount> = to
 		.map(str::parse)
 		.transpose()
@@ -183,6 +217,13 @@ pub async fn get_messages(
 			.ok();
 	}
 
+	// An edit arriving after this scan starts must not suppress its predecessor.
+	let edits = EditFilter::new(
+		services,
+		sender_user,
+		collapse_edits && history_before.is_none(),
+		to.filter(|_| matches!(dir, Direction::Forward)),
+	);
 	let it = match dir {
 		| Direction::Forward => services
 			.timeline
@@ -211,10 +252,12 @@ pub async fn get_messages(
 		})
 	};
 
-	let events: Vec<_> = it
+	let events = it
 		.inspect(|(count, _)| scanned = Some(*count))
 		.ready_take_while(|(count, _)| !reached_to(*count))
-		.ready_filter_map(|item| event_filter(item, filter))
+		.ready_filter_map(|item| event_filter(item, filter, history_before.is_some()));
+	let events: Vec<_> = edits
+		.apply(events)
 		.wide_filter_map(|item| related_by_filter(services, shortroomid, filter, item))
 		.wide_filter_map(|item| event_filters(services, sender_user, item, bypass_visibility))
 		.take(limit)
@@ -222,7 +265,7 @@ pub async fn get_messages(
 		.wide_then(async |(count, pdu)| {
 			let pdu = services
 				.pdu_metadata
-				.bundle_aggregations(sender_user, pdu)
+				.bundle_for_timeline(sender_user, pdu, history_before)
 				.await;
 
 			(count, pdu)
@@ -260,7 +303,11 @@ pub async fn get_messages(
 	// from stream exhaustion.
 	let stopped_at_to = scanned.is_some_and(reached_to);
 	let exhausted = matches!(dir, Direction::Backward) && events.len() < limit && !stopped_at_to;
-	let next_token = if exhausted { scanned } else { events.last().map(at!(0)) };
+	let next_token = if exhausted {
+		scanned.filter(|_| history_before.is_none() && !collapse_edits)
+	} else {
+		events.last().map(at!(0))
+	};
 
 	let chunk = events
 		.into_iter()
@@ -432,10 +479,192 @@ where
 			.await
 }
 
+#[derive(Deserialize)]
+pub(crate) struct TimelineQuery {
+	#[serde(rename = "org.agentteams.history_before")]
+	pub history_before: Option<OwnedEventId>,
+	#[serde(rename = "org.agentteams.collapse_edits")]
+	pub collapse_edits: Option<bool>,
+}
+
+pub(crate) fn timeline_query(uri: &Uri) -> Result<TimelineQuery> {
+	serde_html_form::from_str(uri.query().unwrap_or_default())
+		.map_err(|_| err!(Request(InvalidParam("Invalid history query"))))
+}
+
+#[derive(Deserialize)]
+struct HistoryContent {
+	msgtype: String,
+	#[serde(default, rename = "org.agentteams.progress_only")]
+	progress: bool,
+	#[serde(default, rename = "org.agentteams.streaming")]
+	streaming: bool,
+	#[serde(rename = "m.relates_to")]
+	relation: Option<HistoryRelation>,
+}
+
+#[derive(Deserialize)]
+struct HistoryRelation {
+	event_id: Option<OwnedEventId>,
+	rel_type: Option<RelationType>,
+}
+
+#[derive(Deserialize)]
+struct EditContent {
+	#[serde(rename = "m.new_content")]
+	content: Option<EditBody>,
+}
+
+#[derive(Deserialize)]
+struct EditBody {
+	body: Option<String>,
+}
+
+impl EditContent {
+	fn has_body(&self) -> bool {
+		self.content
+			.as_ref()
+			.and_then(|c| c.body.as_deref())
+			.is_some_and(|b| !b.trim().is_empty())
+	}
+}
+
+struct Snapshot {
+	sender: OwnedUserId,
+	count: PduCount,
+}
+
+impl Snapshot {
+	fn supersedes(&self, sender: &UserId, count: PduCount) -> bool {
+		self.sender == sender && self.count > count
+	}
+}
+
+/// Look up the newest replacement once per target, including across page
+/// boundaries. Missing or unusable snapshots must never hide an earlier body.
+pub(crate) struct EditFilter<'a> {
+	services: &'a Services,
+	user: &'a UserId,
+	before: Option<PduCount>,
+	latest: HashMap<OwnedEventId, Option<Snapshot>>,
+}
+
+impl<'a> EditFilter<'a> {
+	pub(crate) fn new(
+		services: &'a Services,
+		user: &'a UserId,
+		enabled: bool,
+		before: Option<PduCount>,
+	) -> Self {
+		Self {
+			services,
+			user,
+			before: enabled.then(|| {
+				before.unwrap_or_else(|| {
+					PduCount::Normal(services.globals.current_count()).saturating_add(1)
+				})
+			}),
+			latest: HashMap::new(),
+		}
+	}
+
+	async fn snapshot(&self, target: &EventId, room: &RoomId) -> Option<Snapshot> {
+		let parent = self
+			.services
+			.timeline
+			.get_pdu(target)
+			.await
+			.ok()?;
+		if parent.room_id() != room || *parent.kind() != RoomMessage {
+			return None;
+		}
+		let edit = self
+			.services
+			.pdu_metadata
+			.newest_replacement(&parent, self.before)
+			.await?;
+		let access = &self.services.state_accessor;
+		if !edit.get_content::<EditContent>().ok()?.has_body()
+			|| access.erased_for(self.user, &edit).await
+			|| !access.user_can_see_event(self.user, &edit).await
+		{
+			return None;
+		}
+		let id = self
+			.services
+			.timeline
+			.get_pdu_id(edit.event_id())
+			.await
+			.ok()?;
+		Some(Snapshot {
+			sender: edit.sender().to_owned(),
+			count: id.pdu_count(),
+		})
+	}
+
+	pub(crate) async fn keep(&mut self, count: PduCount, pdu: &PduEvent) -> bool {
+		if self.before.is_none() || *pdu.kind() != RoomMessage {
+			return true;
+		}
+		let Some(HistoryRelation {
+			rel_type: Some(RelationType::Replacement),
+			event_id: Some(target),
+		}) = pdu.get_content::<HistoryContent>()
+			.ok()
+			.and_then(|c| c.relation)
+		else {
+			return true;
+		};
+		let latest = if let Some(cached) = self.latest.get(&target) {
+			cached
+		} else {
+			let snapshot = self.snapshot(&target, pdu.room_id()).await;
+			self.latest.entry(target).or_insert(snapshot)
+		};
+		latest
+			.as_ref()
+			.is_none_or(|newest| !newest.supersedes(pdu.sender(), count))
+	}
+
+	pub(crate) fn apply<S>(self, events: S) -> impl Stream<Item = PdusIterItem> + Send + 'a
+	where
+		S: Stream<Item = PdusIterItem> + Send + 'a,
+	{
+		stream::unfold((self, Box::pin(events)), async |(mut edits, mut events)| {
+			while let Some((count, pdu)) = events.next().await {
+				if edits.keep(count, &pdu).await {
+					return Some(((count, pdu), (edits, events)));
+				}
+			}
+			None
+		})
+	}
+}
+
 #[inline]
-pub(crate) fn event_filter(item: PdusIterItem, filter: &RoomEventFilter) -> Option<PdusIterItem> {
+pub(crate) fn event_filter(
+	item: PdusIterItem,
+	filter: &RoomEventFilter,
+	history: bool,
+) -> Option<PdusIterItem> {
 	let (_, pdu) = &item;
-	filter.matches(pdu).then_some(item)
+	if !filter.matches(pdu) {
+		return None;
+	}
+	if history {
+		if *pdu.kind() != RoomMessage || pdu.is_redacted() {
+			return None;
+		}
+		let content = pdu.get_content::<HistoryContent>().ok()?;
+		if content.msgtype != "m.text"
+			|| content.progress
+			|| content.streaming
+			|| content.relation.and_then(|r| r.rel_type) == Some(RelationType::Replacement)
+		{
+			return None;
+		}
+	}
+	Some(item)
 }
 
 /// MSC4115: stamp `unsigned.membership` on a served PDU with the requesting
@@ -490,4 +719,100 @@ fn _is_sorted() {
 		IGNORED_MESSAGE_TYPES.is_sorted(),
 		"IGNORED_MESSAGE_TYPES must be sorted by the developer"
 	);
+}
+
+#[cfg(test)]
+mod history_tests {
+	use serde_json::json;
+
+	use super::*;
+
+	#[test]
+	fn collapse_is_default_but_recovery_stays_opt_in() {
+		let query = timeline_query(&"/messages?limit=20".parse().unwrap()).unwrap();
+		assert!(query.history_before.is_none() && query.collapse_edits.unwrap_or(true));
+		let uri = "/messages?org.agentteams.collapse_edits=false"
+			.parse()
+			.unwrap();
+		assert_eq!(timeline_query(&uri).unwrap().collapse_edits, Some(false));
+		let uri = "/messages?org.agentteams.history_before=%24anchor"
+			.parse()
+			.unwrap();
+		assert_eq!(
+			timeline_query(&uri)
+				.unwrap()
+				.history_before
+				.unwrap()
+				.as_str(),
+			"$anchor"
+		);
+	}
+
+	#[test]
+	fn only_recovery_excludes_progress_and_standalone_edits() {
+		let filter = RoomEventFilter::default();
+		for (content, keep) in [
+			(json!({"msgtype":"m.text","body":"final"}), true),
+			(
+				json!({"msgtype":"m.text","body":"reply","m.relates_to":{"m.in_reply_to":{"event_id":"$a"}}}),
+				true,
+			),
+			(json!({"msgtype":"m.notice","body":"processing"}), false),
+			(json!({"msgtype":"m.text","org.agentteams.progress_only":true}), false),
+			(json!({"msgtype":"m.text","org.agentteams.streaming":true}), false),
+			(
+				json!({"msgtype":"m.text","m.relates_to":{"rel_type":"m.replace","event_id":"$a"}}),
+				false,
+			),
+		] {
+			let pdu: PduEvent = serde_json::from_value(json!({
+				"type": "m.room.message", "content": content, "event_id":"$test",
+				"room_id":"!room:example.com", "sender":"@alice:example.com",
+				"prev_events":[], "auth_events":[], "origin_server_ts":1, "depth":1,
+				"hashes":{"sha256":"test"}
+			}))
+			.unwrap();
+			let item = (PduCount::min(), pdu);
+			assert!(event_filter(item.clone(), &filter, false).is_some());
+			assert_eq!(event_filter(item, &filter, true).is_some(), keep);
+		}
+	}
+
+	#[test]
+	fn latest_and_concurrent_edits_survive() {
+		let sender = ruma::user_id!("@agent:example.com");
+		let latest = Snapshot {
+			sender: sender.to_owned(),
+			count: PduCount::Normal(400),
+		};
+		assert!(latest.supersedes(sender, PduCount::Normal(399)));
+		assert!(!latest.supersedes(sender, PduCount::Normal(400)));
+		assert!(!latest.supersedes(sender, PduCount::Normal(401)));
+		assert!(!latest.supersedes(ruma::user_id!("@other:example.com"), PduCount::Normal(399)));
+	}
+
+	#[test]
+	fn missing_or_blank_body_cannot_supersede_an_edit() {
+		for content in [json!({}), json!({"m.new_content":{"org.agentteams.queued":true}})] {
+			assert!(
+				!serde_json::from_value::<EditContent>(content)
+					.unwrap()
+					.has_body()
+			);
+		}
+		for (body, usable) in [
+			(json!("still streaming"), true),
+			(json!(""), false),
+			(json!("   "), false),
+			(json!(null), false),
+		] {
+			let content = json!({
+				"msgtype":"m.text","body":"* ",
+				"m.new_content":{"msgtype":"m.text","body":body,"org.agentteams.streaming":true},
+				"m.relates_to":{"rel_type":"m.replace","event_id":"$root"}
+			});
+			let edit: EditContent = serde_json::from_value(content).unwrap();
+			assert_eq!(edit.has_body(), usable);
+		}
+	}
 }

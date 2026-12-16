@@ -144,6 +144,7 @@ pub(super) async fn load_room(
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &FilterDefinition,
+	collapse_edits: bool,
 ) -> Result<(JoinedRoom, HashSet<OwnedUserId>, HashSet<OwnedUserId>)> {
 	let restored = services
 		.state_accessor
@@ -155,8 +156,16 @@ pub(super) async fn load_room(
 		since
 	};
 	let initial = since == 0;
-	let (timeline_pdus, limited, last_timeline_count) =
-		load_join_timeline(services, sender_user, room_id, since, next_batch, filter).await?;
+	let (timeline_pdus, limited, last_timeline_count) = load_join_timeline(
+		services,
+		sender_user,
+		room_id,
+		since,
+		next_batch,
+		filter,
+		collapse_edits,
+	)
+	.await?;
 
 	let timeline_changed = last_timeline_count.into_unsigned() > since;
 	debug_assert!(
@@ -451,6 +460,7 @@ async fn load_join_timeline(
 	since: u64,
 	next_batch: u64,
 	filter: &FilterDefinition,
+	collapse_edits: bool,
 ) -> Result<(Vec<(PduCount, PduEvent)>, bool, PduCount)> {
 	let timeline_limit: usize = filter
 		.room
@@ -468,6 +478,7 @@ async fn load_join_timeline(
 		PduCount::Normal(since),
 		Some(PduCount::Normal(next_batch)),
 		timeline_limit,
+		collapse_edits,
 	)
 	.await
 }

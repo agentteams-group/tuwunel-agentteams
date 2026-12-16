@@ -1,4 +1,4 @@
-use axum::extract::State;
+use axum::{extract::State, http::Uri};
 use futures::{
 	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt,
 	future::{OptionFuture, join, join3, try_join},
@@ -19,7 +19,7 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_matrix::{
-	Event,
+	Event, PduCount,
 	pdu::{PduEvent, RawPduId},
 };
 use tuwunel_service::{
@@ -35,7 +35,7 @@ use tuwunel_service::{
 use crate::{
 	Ruma, is_ignored_pdu,
 	message::{
-		add_membership_unsigned, event_filter, event_filters, ignored_filter,
+		EditFilter, add_membership_unsigned, event_filter, event_filters, ignored_filter,
 		lazy_loading_witness, related_by_filter, with_membership,
 	},
 };
@@ -51,14 +51,25 @@ const LIMIT_DEFAULT: usize = 10;
 ///   if the user was joined, depending on history_visibility)
 pub(crate) async fn get_context_route(
 	State(services): State<crate::State>,
+	uri: Uri,
 	body: Ruma<get_context::v3::Request>,
 ) -> Result<get_context::v3::Response> {
+	let query = super::message::timeline_query(&uri)?;
+	if query
+		.history_before
+		.as_deref()
+		.is_some_and(|id| id.as_str() != body.event_id.as_str())
+	{
+		return Err!(Request(InvalidParam("History anchor must match the context event")));
+	}
 	event_context(&services, ContextArgs {
 		room_id: &body.room_id,
 		event_id: &body.event_id,
 		sender_user: body.sender_user(),
 		sender_device: body.sender_device.as_deref(),
 		filter: &body.filter,
+		history: query.history_before.is_some(),
+		collapse_edits: query.collapse_edits.unwrap_or(true),
 		limit: Some(body.limit),
 		bypass_visibility: false,
 	})
@@ -83,6 +94,12 @@ pub struct ContextArgs<'a> {
 	/// Filter for timeline events and membership state.
 	pub filter: &'a RoomEventFilter,
 
+	/// Only recover AgentTeams messages before the base event.
+	pub history: bool,
+
+	/// Skip superseded edits on both sides while retaining the requested event.
+	pub collapse_edits: bool,
+
 	/// Requested maximum number of surrounding timeline events.
 	pub limit: Option<UInt>,
 
@@ -106,6 +123,8 @@ pub async fn event_context(
 		sender_user,
 		sender_device,
 		filter,
+		history,
+		collapse_edits,
 		limit,
 		bypass_visibility,
 	} = args;
@@ -142,6 +161,9 @@ pub async fn event_context(
 	let half = TimelineHalf {
 		services,
 		filter,
+		history,
+		edit_before: history.then_some(base_count),
+		collapse_edits,
 		shortroomid,
 		sender_user,
 		encrypted,
@@ -161,7 +183,7 @@ pub async fn event_context(
 		services
 			.timeline
 			.pdus(Some(sender_user), room_id, Some(base_count)),
-		limit.div_ceil(2),
+		if history { 0 } else { limit.div_ceil(2) },
 	);
 
 	let (base_event, events_before, events_after): (_, Vec<_>, Vec<_>) =
@@ -212,7 +234,7 @@ pub async fn event_context(
 	let event = OptionFuture::from(base_event.map(at!(1)).map(|pdu| {
 		services
 			.pdu_metadata
-			.bundle_aggregations(sender_user, pdu)
+			.bundle_for_timeline(sender_user, pdu, half.edit_before)
 	}))
 	.await
 	.map(Event::into_format);
@@ -224,6 +246,7 @@ pub async fn event_context(
 			.last()
 			.map(at!(0))
 			.or(Some(base_count))
+			.filter(|_| !history || events_before.len() == limit / 2)
 			.as_ref()
 			.map(ToString::to_string),
 
@@ -252,7 +275,7 @@ pub async fn event_context(
 	})
 }
 
-async fn resolve_base_event(
+pub(super) async fn resolve_base_event(
 	services: &Services,
 	room_id: &RoomId,
 	event_id: &EventId,
@@ -329,6 +352,9 @@ async fn resolve_base_event(
 struct TimelineHalf<'a> {
 	services: &'a Services,
 	filter: &'a RoomEventFilter,
+	history: bool,
+	edit_before: Option<PduCount>,
+	collapse_edits: bool,
 	shortroomid: ShortRoomId,
 	sender_user: &'a UserId,
 	encrypted: bool,
@@ -346,14 +372,20 @@ where
 	let TimelineHalf {
 		services,
 		filter,
+		history,
+		edit_before,
+		collapse_edits,
 		shortroomid,
 		sender_user,
 		encrypted,
 		bypass_visibility,
 	} = half;
 
-	pdus.ignore_err()
-		.ready_filter_map(|item| event_filter(item, filter))
+	let events = pdus
+		.ignore_err()
+		.ready_filter_map(|item| event_filter(item, filter, history));
+	EditFilter::new(services, sender_user, collapse_edits && !history, None)
+		.apply(events)
 		.wide_filter_map(|item| related_by_filter(services, shortroomid, filter, item))
 		.wide_filter_map(|item| event_filters(services, sender_user, item, bypass_visibility))
 		.take(take)
@@ -361,7 +393,7 @@ where
 		.wide_then(async |(count, pdu)| {
 			let pdu = services
 				.pdu_metadata
-				.bundle_aggregations(sender_user, pdu)
+				.bundle_for_timeline(sender_user, pdu, edit_before)
 				.await;
 
 			(count, pdu)

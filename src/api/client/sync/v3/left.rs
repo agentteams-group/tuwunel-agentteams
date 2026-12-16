@@ -45,6 +45,7 @@ use crate::{ignored_filter, is_empty_account_data_event, with_membership};
 
 type TimelineEventIds = SmallVec<[OwnedEventId; 1]>;
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn collect_rooms<'a>(
 	services: &'a Services,
 	sender_user: &'a UserId,
@@ -53,6 +54,7 @@ pub(super) fn collect_rooms<'a>(
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &'a FilterDefinition,
+	collapse_edits: bool,
 ) -> impl Future<Output = BTreeMap<OwnedRoomId, LeftRoom>> + Send + 'a {
 	services
 		.state_cache
@@ -76,6 +78,7 @@ pub(super) fn collect_rooms<'a>(
 				full_state,
 				state_after,
 				filter,
+				collapse_edits,
 			)
 			.map_ok(move |left_room| (room_id, left_room))
 			.ok()
@@ -104,6 +107,7 @@ async fn handle_left_room(
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &FilterDefinition,
+	collapse_edits: bool,
 ) -> Result<Option<LeftRoom>> {
 	let left_count = services
 		.state_cache
@@ -195,6 +199,7 @@ async fn handle_left_room(
 		full_state,
 		state_after,
 		filter,
+		collapse_edits,
 	)
 	.await
 }
@@ -245,6 +250,7 @@ async fn load_left_room(
 	full_state: bool,
 	state_after: StateAfter,
 	filter: &FilterDefinition,
+	collapse_edits: bool,
 ) -> Result<Option<LeftRoom>> {
 	let initial = since == 0;
 	let timeline_limit: usize = filter
@@ -263,6 +269,7 @@ async fn load_left_room(
 		PduCount::Normal(since),
 		Some(PduCount::Normal(horizon)),
 		timeline_limit.max(1),
+		collapse_edits,
 	)
 	.await
 	.unwrap_or_default();

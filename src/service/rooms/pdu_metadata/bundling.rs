@@ -35,7 +35,21 @@ type Seek = ArrayVec<u8, KEY_LEN>;
 /// folds are skipped unless enabled.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-pub async fn bundle_aggregations(&self, sender_user: &UserId, mut pdu: Pdu) -> Pdu {
+pub async fn bundle_aggregations(&self, sender_user: &UserId, pdu: Pdu) -> Pdu {
+	self.bundle_for_timeline(sender_user, pdu, None)
+		.await
+}
+
+/// For history recovery include the newest edit before the triggering input,
+/// even when general edit bundling is disabled.
+#[implement(Service)]
+#[tracing::instrument(skip_all, level = "trace")]
+pub async fn bundle_for_timeline(
+	&self,
+	sender_user: &UserId,
+	mut pdu: Pdu,
+	history_before: Option<PduCount>,
+) -> Pdu {
 	// MSC4025: an erased sender's event serves as the pruned clone, and a
 	// pruned event carries no aggregations.
 	if let Some(pruned) = self
@@ -50,14 +64,15 @@ pub async fn bundle_aggregations(&self, sender_user: &UserId, mut pdu: Pdu) -> P
 	self.bundle_thread_for(sender_user, &mut pdu)
 		.await;
 
-	let replacement = self
-		.services
-		.server
-		.config
-		.rooms
-		.relations
-		.bundle_edits
-		.then_async(|| self.newest_replacement(&pdu))
+	let replacement = (history_before.is_some()
+		|| self
+			.services
+			.server
+			.config
+			.rooms
+			.relations
+			.bundle_edits)
+		.then_async(|| self.newest_replacement(&pdu, history_before))
 		.await
 		.flatten();
 
@@ -67,6 +82,12 @@ pub async fn bundle_aggregations(&self, sender_user: &UserId, mut pdu: Pdu) -> P
 			.state_accessor
 			.erased_for(sender_user, &replacement)
 			.await
+		&& (history_before.is_none()
+			|| self
+				.services
+				.state_accessor
+				.user_can_see_event(sender_user, &replacement)
+				.await)
 	{
 		let replacement = replacement.without_private_unless_sender(Some(sender_user));
 
@@ -229,7 +250,7 @@ async fn bundle_thread_latest_edit(&self, sender_user: &UserId, pdu: &mut Pdu) {
 		return;
 	}
 
-	let Some(mut replacement_event) = self.newest_replacement(&latest_event).await else {
+	let Some(mut replacement_event) = self.newest_replacement(&latest_event, None).await else {
 		return;
 	};
 
@@ -266,7 +287,7 @@ async fn bundle_thread_latest_edit(&self, sender_user: &UserId, pdu: &mut Pdu) {
 /// `origin_server_ts`, which the typed index sorts on.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-async fn newest_replacement(&self, parent: &Pdu) -> Option<Pdu> {
+pub async fn newest_replacement(&self, parent: &Pdu, before: Option<PduCount>) -> Option<Pdu> {
 	if parent.is_redacted() {
 		return None;
 	}
@@ -279,7 +300,7 @@ async fn newest_replacement(&self, parent: &Pdu) -> Option<Pdu> {
 		.await
 		.ok()?;
 
-	let replacements = self.replacement_children(parent, parent_id);
+	let replacements = self.replacement_children(parent, parent_id, before);
 
 	pin_mut!(replacements);
 	replacements.next().await
@@ -293,6 +314,7 @@ fn replacement_children<'a>(
 	&'a self,
 	parent: &'a Pdu,
 	parent_id: PduId,
+	before: Option<PduCount>,
 ) -> impl Stream<Item = Pdu> + Send + 'a {
 	let shortroomid = parent_id.shortroomid;
 	let prefix = prefix(shortroomid, parent_id.count, Tag::Replace);
@@ -309,6 +331,7 @@ fn replacement_children<'a>(
 		.ready_take_while(move |key| key.starts_with(&prefix))
 		.map(|key| u64_from_u8(&key[CHILD_COUNT_OFFSET..KEY_LEN]))
 		.map(PduCount::from_unsigned)
+		.ready_filter(move |count| before.is_none_or(|upper| *count < upper))
 		.map(move |count| (shortroomid, count))
 		.filter_map(async |(shortroomid, count)| {
 			let child_id: RawPduId = PduId { shortroomid, count }.into();
